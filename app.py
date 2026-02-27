@@ -1,0 +1,419 @@
+"""
+GVIX — Global Volatility Index
+A 30-day rolling volatility dashboard comparing custom portfolios
+against the Butterfly benchmark (SPY / GLD / BIL / AGG / DBC).
+"""
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+import yfinance as yf
+from datetime import datetime, timedelta
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+
+BUTTERFLY: dict[str, float] = {
+    "SPY": 0.20,   # US Large-Cap Equities
+    "GLD": 0.20,   # Gold
+    "BIL": 0.20,   # Short-term T-Bills (cash proxy)
+    "AGG": 0.20,   # US Aggregate Bonds
+    "DBC": 0.20,   # Broad Commodities
+}
+
+TICKER_LABELS: dict[str, str] = {
+    "SPY": "S&P 500",
+    "GLD": "Gold",
+    "BIL": "T-Bills",
+    "AGG": "US Bonds",
+    "DBC": "Commodities",
+}
+
+ASSET_COLORS: dict[str, str] = {
+    "SPY": "#2196F3",
+    "GLD": "#FFD700",
+    "BIL": "#4CAF50",
+    "AGG": "#CE93D8",
+    "DBC": "#FF7043",
+}
+
+VOL_WINDOW   = 30          # trading days
+ANNUALIZE    = np.sqrt(252)
+
+PERIOD_MAP: dict[str, timedelta] = {
+    "30D":  timedelta(days=45),
+    "1Y":   timedelta(days=365),
+    "3Y":   timedelta(days=365 * 3),
+    "5Y":   timedelta(days=365 * 5),
+    "10Y":  timedelta(days=365 * 10),
+}
+
+# ── Page config ───────────────────────────────────────────────────────────────
+
+st.set_page_config(
+    page_title="GVIX — Global Volatility Index",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Minimal CSS tweaks
+st.markdown(
+    """
+    <style>
+    .metric-label  { font-size: 0.75rem !important; }
+    .stMetric      { border: 1px solid #1E2A3A; border-radius: 6px; padding: 8px 12px; }
+    div[data-testid="stHorizontalBlock"] > div { gap: 0.5rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# ── Data layer ────────────────────────────────────────────────────────────────
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_prices(tickers: tuple[str, ...], start: str, end: str) -> pd.DataFrame:
+    """Download adjusted close prices via yfinance, return a tidy DataFrame."""
+    if not tickers:
+        return pd.DataFrame()
+
+    raw = yf.download(
+        list(tickers),
+        start=start,
+        end=end,
+        auto_adjust=True,
+        progress=False,
+        threads=True,
+    )
+
+    if raw.empty:
+        return pd.DataFrame()
+
+    # yfinance returns MultiIndex columns when >1 ticker: (field, ticker)
+    if isinstance(raw.columns, pd.MultiIndex):
+        close = raw["Close"]
+        if isinstance(close, pd.Series):          # only one ticker came back
+            close = close.to_frame(name=tickers[0])
+    else:
+        close = raw[["Close"]].rename(columns={"Close": tickers[0]})
+
+    return close.dropna(how="all")
+
+
+# ── Calculations ──────────────────────────────────────────────────────────────
+
+def daily_returns(prices: pd.DataFrame) -> pd.DataFrame:
+    return prices.pct_change().dropna()
+
+
+def rolling_vol(prices: pd.DataFrame, window: int = VOL_WINDOW) -> pd.DataFrame:
+    """Per-asset 30-day rolling annualised volatility."""
+    return daily_returns(prices).rolling(window).std() * ANNUALIZE
+
+
+def portfolio_rolling_vol(
+    prices: pd.DataFrame,
+    weights: dict[str, float],
+    window: int = VOL_WINDOW,
+) -> pd.Series:
+    """
+    30-day rolling annualised volatility of a portfolio.
+    Computes portfolio daily returns first, then rolls std.
+    """
+    tickers = [t for t in weights if t in prices.columns]
+    if not tickers:
+        return pd.Series(dtype=float)
+
+    w = np.array([weights[t] for t in tickers], dtype=float)
+    w /= w.sum()
+
+    port_ret = daily_returns(prices[tickers]).dot(w)
+    return (port_ret.rolling(window).std() * ANNUALIZE).rename("vol")
+
+
+def zscore_normalize(df: pd.DataFrame) -> pd.DataFrame:
+    """Z-score each column relative to its own period-wide mean and std."""
+    return df.apply(lambda s: (s - s.mean()) / s.std(), axis=0)
+
+
+# ── Sidebar — controls & portfolio builder ────────────────────────────────────
+
+with st.sidebar:
+    st.markdown("## GVIX Controls")
+
+    period = st.radio(
+        "Look-back Period",
+        list(PERIOD_MAP.keys()),
+        index=1,
+        horizontal=True,
+    )
+
+    st.divider()
+    st.markdown("### Your Portfolio")
+    st.caption("Enter tickers and allocation weights (must sum to 100 %).")
+
+    # Initialise session rows
+    if "portfolio_rows" not in st.session_state:
+        st.session_state.portfolio_rows = [
+            {"ticker": "SPY",  "weight": 60.0},
+            {"ticker": "AGG",  "weight": 40.0},
+        ]
+
+    rows_to_keep = []
+    for i, row in enumerate(st.session_state.portfolio_rows):
+        c1, c2, c3 = st.columns([3, 2, 1])
+        new_ticker = c1.text_input(
+            "Ticker", value=row["ticker"], key=f"tk_{i}",
+            label_visibility="collapsed", placeholder="e.g. AAPL",
+        ).upper().strip()
+        new_weight = c2.number_input(
+            "Wt %", min_value=0.0, max_value=100.0,
+            value=float(row["weight"]), step=5.0, key=f"wt_{i}",
+            label_visibility="collapsed",
+        )
+        remove = c3.button("✕", key=f"rm_{i}", help="Remove row")
+        if not remove:
+            rows_to_keep.append({"ticker": new_ticker, "weight": new_weight})
+
+    # Guard: always keep at least one row
+    if not rows_to_keep:
+        rows_to_keep = [{"ticker": "", "weight": 100.0}]
+    st.session_state.portfolio_rows = rows_to_keep
+
+    if st.button("＋ Add Ticker", use_container_width=True):
+        st.session_state.portfolio_rows.append({"ticker": "", "weight": 0.0})
+        st.rerun()
+
+    total_w = sum(r["weight"] for r in st.session_state.portfolio_rows)
+    if abs(total_w - 100.0) < 0.05:
+        st.success(f"Weights: {total_w:.1f} % ✓")
+    else:
+        st.warning(f"Weights sum to {total_w:.1f} % — need 100 %")
+        if st.button("Normalize to 100 %", use_container_width=True):
+            if total_w > 0:
+                for r in st.session_state.portfolio_rows:
+                    r["weight"] = round(r["weight"] / total_w * 100, 2)
+            st.rerun()
+
+    st.divider()
+    st.markdown("### Butterfly Benchmark")
+    for tk, label in TICKER_LABELS.items():
+        st.markdown(
+            f"<span style='color:{ASSET_COLORS[tk]}'>■</span> "
+            f"**{tk}** — {label} (20 %)",
+            unsafe_allow_html=True,
+        )
+
+# ── Date range ────────────────────────────────────────────────────────────────
+
+today       = datetime.today()
+period_end  = today
+period_start = today - PERIOD_MAP[period]
+# Warm-up buffer so the first in-period point has a full 30-day window
+fetch_start = period_start - timedelta(days=60)
+
+# ── Fetch data ────────────────────────────────────────────────────────────────
+
+user_tickers = tuple(
+    r["ticker"] for r in st.session_state.portfolio_rows if r["ticker"]
+)
+all_tickers = tuple(sorted(set(list(BUTTERFLY.keys()) + list(user_tickers))))
+
+with st.spinner("Loading market data…"):
+    try:
+        prices = fetch_prices(
+            all_tickers,
+            fetch_start.strftime("%Y-%m-%d"),
+            period_end.strftime("%Y-%m-%d"),
+        )
+    except Exception as exc:
+        st.error(f"Data fetch failed: {exc}")
+        st.stop()
+
+if prices.empty:
+    st.error("No price data returned. Check your internet connection and try again.")
+    st.stop()
+
+# Warn about any unrecognised user tickers
+bad_tickers = [t for t in user_tickers if t and t not in prices.columns]
+if bad_tickers:
+    st.warning(
+        f"Could not load data for: **{', '.join(bad_tickers)}** — "
+        "these tickers will be skipped."
+    )
+
+# ── Butterfly (GVIX) vol ──────────────────────────────────────────────────────
+
+butterfly_prices = prices[list(BUTTERFLY.keys())].dropna()
+gvix_full  = portfolio_rolling_vol(butterfly_prices, BUTTERFLY)
+gvix_chart = gvix_full[gvix_full.index >= pd.Timestamp(period_start)]
+
+# ── User portfolio vol ────────────────────────────────────────────────────────
+
+valid_user: dict[str, float] = {
+    r["ticker"]: r["weight"]
+    for r in st.session_state.portfolio_rows
+    if r["ticker"] and r["ticker"] in prices.columns
+}
+
+user_port_chart: pd.Series | None = None
+if valid_user:
+    user_prices = prices[list(valid_user.keys())].dropna()
+    user_full   = portfolio_rolling_vol(user_prices, valid_user)
+    user_port_chart = user_full[user_full.index >= pd.Timestamp(period_start)]
+
+# ── Asset rolling vol (Z-score) ───────────────────────────────────────────────
+
+asset_vol_full   = rolling_vol(butterfly_prices)
+asset_vol_period = asset_vol_full[asset_vol_full.index >= pd.Timestamp(period_start)]
+asset_vol_z      = zscore_normalize(asset_vol_period)
+
+# ── Header ────────────────────────────────────────────────────────────────────
+
+st.markdown("# GVIX — Global Volatility Index")
+st.caption(
+    f"30-day rolling annualised volatility · {period} view · "
+    f"Data through {today.strftime('%b %d, %Y')}"
+)
+
+# Metrics row
+m_cols = st.columns(len(BUTTERFLY) + 2)
+
+# GVIX current level
+if not gvix_chart.dropna().empty:
+    cur_gvix = gvix_chart.dropna().iloc[-1] * 100
+    prev_gvix = gvix_chart.dropna().iloc[-2] * 100 if len(gvix_chart.dropna()) > 1 else cur_gvix
+    m_cols[0].metric("GVIX", f"{cur_gvix:.1f}%", f"{cur_gvix - prev_gvix:+.2f}%")
+
+# User portfolio current level
+if user_port_chart is not None and not user_port_chart.dropna().empty:
+    cur_u = user_port_chart.dropna().iloc[-1] * 100
+    delta_vs_gvix = cur_u - cur_gvix if not gvix_chart.dropna().empty else 0
+    m_cols[1].metric("Your Portfolio", f"{cur_u:.1f}%", f"{delta_vs_gvix:+.2f}% vs GVIX")
+
+# Per-asset vol + z-score
+for i, ticker in enumerate(BUTTERFLY.keys()):
+    col = m_cols[i + 2]
+    if ticker in asset_vol_period.columns and not asset_vol_period[ticker].dropna().empty:
+        last_vol = asset_vol_period[ticker].dropna().iloc[-1] * 100
+        last_z   = asset_vol_z[ticker].dropna().iloc[-1] if ticker in asset_vol_z.columns else 0
+        col.metric(
+            f"{ticker}",
+            f"{last_vol:.1f}%",
+            f"z={last_z:+.2f}",
+            help=TICKER_LABELS[ticker],
+        )
+
+st.divider()
+
+# ── Chart 1 — Portfolio vol vs GVIX ──────────────────────────────────────────
+
+fig1 = go.Figure()
+
+# GVIX shaded area
+fig1.add_trace(go.Scatter(
+    x=gvix_chart.index,
+    y=(gvix_chart * 100).round(2),
+    name="GVIX (Butterfly)",
+    mode="lines",
+    line=dict(color="#2196F3", width=2.5),
+    fill="tozeroy",
+    fillcolor="rgba(33,150,243,0.08)",
+    hovertemplate="%{y:.2f}%<extra>GVIX</extra>",
+))
+
+# User portfolio line
+if user_port_chart is not None and not user_port_chart.dropna().empty:
+    fig1.add_trace(go.Scatter(
+        x=user_port_chart.index,
+        y=(user_port_chart * 100).round(2),
+        name="Your Portfolio",
+        mode="lines",
+        line=dict(color="#FF5722", width=2, dash="dash"),
+        hovertemplate="%{y:.2f}%<extra>Your Portfolio</extra>",
+    ))
+
+fig1.update_layout(
+    title=dict(
+        text="30-Day Rolling Annualised Volatility",
+        font=dict(size=16),
+    ),
+    xaxis_title="",
+    yaxis_title="Annualised Vol (%)",
+    yaxis_ticksuffix="%",
+    template="plotly_dark",
+    paper_bgcolor="#0E1117",
+    plot_bgcolor="#0E1117",
+    height=400,
+    hovermode="x unified",
+    margin=dict(t=55, b=35, l=55, r=20),
+    legend=dict(
+        orientation="h",
+        yanchor="bottom", y=1.02,
+        xanchor="right",  x=1,
+    ),
+)
+
+st.plotly_chart(fig1, use_container_width=True)
+
+# ── Chart 2 — Asset vol Z-score ───────────────────────────────────────────────
+
+fig2 = go.Figure()
+
+for ticker in BUTTERFLY.keys():
+    if ticker not in asset_vol_z.columns:
+        continue
+    series = asset_vol_z[ticker].dropna()
+    if series.empty:
+        continue
+    fig2.add_trace(go.Scatter(
+        x=series.index,
+        y=series.round(3),
+        name=f"{ticker} ({TICKER_LABELS[ticker]})",
+        mode="lines",
+        line=dict(color=ASSET_COLORS[ticker], width=2),
+        hovertemplate="%{y:.2f}σ<extra>" + ticker + "</extra>",
+    ))
+
+# Reference lines
+for level, label, alpha in [(0, "mean", 0.4), (1, "+1σ", 0.25), (-1, "−1σ", 0.25)]:
+    fig2.add_hline(
+        y=level,
+        line_dash="dot" if level == 0 else "dash",
+        line_color=f"rgba(255,255,255,{alpha})",
+        annotation_text=label,
+        annotation_position="right",
+        annotation_font_color=f"rgba(255,255,255,{alpha + 0.2})",
+        annotation_font_size=11,
+    )
+
+fig2.update_layout(
+    title=dict(
+        text="Asset Volatility — Z-Score Normalised (vs Selected Period)",
+        font=dict(size=16),
+    ),
+    xaxis_title="",
+    yaxis_title="Z-Score (σ)",
+    template="plotly_dark",
+    paper_bgcolor="#0E1117",
+    plot_bgcolor="#0E1117",
+    height=420,
+    hovermode="x unified",
+    margin=dict(t=55, b=35, l=55, r=80),
+    legend=dict(
+        orientation="h",
+        yanchor="bottom", y=1.02,
+        xanchor="right",  x=1,
+    ),
+)
+
+st.plotly_chart(fig2, use_container_width=True)
+
+# ── Footer ────────────────────────────────────────────────────────────────────
+
+st.caption(
+    "Data via Yahoo Finance (yfinance). "
+    "Volatility = 30-day rolling std of daily log returns × √252. "
+    "Z-score computed relative to the selected look-back period. "
+    "Not financial advice."
+)
