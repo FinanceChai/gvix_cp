@@ -131,6 +131,38 @@ def portfolio_rolling_vol(
     return (port_ret.rolling(window).std() * ANNUALIZE).rename("vol")
 
 
+def portfolio_rolling_sharpe(
+    prices: pd.DataFrame,
+    weights: dict[str, float],
+    rf_prices: pd.DataFrame,
+    window: int = VOL_WINDOW,
+) -> pd.Series:
+    """
+    30-day rolling annualised Sharpe ratio.
+    Excess return = portfolio return - BIL (risk-free) return.
+    Sharpe = annualised mean excess return / annualised std of excess return.
+    """
+    tickers = [t for t in weights if t in prices.columns]
+    if not tickers:
+        return pd.Series(dtype=float)
+
+    w = np.array([weights[t] for t in tickers], dtype=float)
+    w /= w.sum()
+
+    port_ret = daily_returns(prices[tickers]).dot(w)
+
+    if "BIL" in rf_prices.columns:
+        rf_ret = daily_returns(rf_prices[["BIL"]])["BIL"].reindex(port_ret.index).fillna(0)
+    else:
+        rf_ret = pd.Series(0.0, index=port_ret.index)
+
+    excess = port_ret - rf_ret
+    roll_mean = excess.rolling(window).mean() * 252
+    roll_std  = excess.rolling(window).std() * ANNUALIZE
+
+    return (roll_mean / roll_std.replace(0, np.nan)).rename("sharpe")
+
+
 def zscore_normalize(df: pd.DataFrame) -> pd.DataFrame:
     """Z-score each column relative to its own period-wide mean and std."""
     return df.apply(lambda s: (s - s.mean()) / s.std(), axis=0)
@@ -262,6 +294,16 @@ if valid_user:
     user_full   = portfolio_rolling_vol(user_prices, valid_user)
     user_port_chart = user_full[user_full.index >= pd.Timestamp(period_start)]
 
+# ── Sharpe ratios ─────────────────────────────────────────────────────────────
+
+gvix_sharpe_full  = portfolio_rolling_sharpe(butterfly_prices, BUTTERFLY, butterfly_prices)
+gvix_sharpe_chart = gvix_sharpe_full[gvix_sharpe_full.index >= pd.Timestamp(period_start)]
+
+user_sharpe_chart: pd.Series | None = None
+if valid_user:
+    user_sharpe_full  = portfolio_rolling_sharpe(user_prices, valid_user, butterfly_prices)
+    user_sharpe_chart = user_sharpe_full[user_sharpe_full.index >= pd.Timestamp(period_start)]
+
 # ── Asset rolling vol (Z-score) ───────────────────────────────────────────────
 
 asset_vol_full   = rolling_vol(butterfly_prices)
@@ -276,24 +318,36 @@ st.caption(
     f"Data through {today.strftime('%b %d, %Y')}"
 )
 
-# Metrics row
-m_cols = st.columns(len(BUTTERFLY) + 2)
+# Metrics row: [GVIX vol | GVIX Sharpe | User vol | User Sharpe | SPY | GLD | BIL | AGG | DBC]
+m_cols = st.columns(len(BUTTERFLY) + 4)
 
-# GVIX current level
+cur_gvix        = None
+cur_gvix_sharpe = None
+
+# GVIX vol + Sharpe
 if not gvix_chart.dropna().empty:
-    cur_gvix = gvix_chart.dropna().iloc[-1] * 100
+    cur_gvix  = gvix_chart.dropna().iloc[-1] * 100
     prev_gvix = gvix_chart.dropna().iloc[-2] * 100 if len(gvix_chart.dropna()) > 1 else cur_gvix
-    m_cols[0].metric("GVIX", f"{cur_gvix:.1f}%", f"{cur_gvix - prev_gvix:+.2f}%")
+    cur_gvix_sharpe = gvix_sharpe_chart.dropna().iloc[-1] if not gvix_sharpe_chart.dropna().empty else None
+    m_cols[0].metric("GVIX Vol", f"{cur_gvix:.1f}%", f"{cur_gvix - prev_gvix:+.2f}%")
+    m_cols[1].metric("GVIX Sharpe", f"{cur_gvix_sharpe:.2f}" if cur_gvix_sharpe is not None else "—")
 
-# User portfolio current level
+# User portfolio vol + Sharpe
 if user_port_chart is not None and not user_port_chart.dropna().empty:
-    cur_u = user_port_chart.dropna().iloc[-1] * 100
-    delta_vs_gvix = cur_u - cur_gvix if not gvix_chart.dropna().empty else 0
-    m_cols[1].metric("Your Portfolio", f"{cur_u:.1f}%", f"{delta_vs_gvix:+.2f}% vs GVIX")
+    cur_u        = user_port_chart.dropna().iloc[-1] * 100
+    delta_vol    = cur_u - cur_gvix if cur_gvix is not None else 0
+    cur_u_sharpe = user_sharpe_chart.dropna().iloc[-1] if user_sharpe_chart is not None and not user_sharpe_chart.dropna().empty else None
+    delta_sharpe = (cur_u_sharpe - cur_gvix_sharpe) if (cur_u_sharpe is not None and cur_gvix_sharpe is not None) else None
+    m_cols[2].metric("Your Vol", f"{cur_u:.1f}%", f"{delta_vol:+.2f}% vs GVIX")
+    m_cols[3].metric(
+        "Your Sharpe",
+        f"{cur_u_sharpe:.2f}" if cur_u_sharpe is not None else "—",
+        f"{delta_sharpe:+.2f} vs GVIX" if delta_sharpe is not None else None,
+    )
 
 # Per-asset vol + z-score
 for i, ticker in enumerate(BUTTERFLY.keys()):
-    col = m_cols[i + 2]
+    col = m_cols[i + 4]
     if ticker in asset_vol_period.columns and not asset_vol_period[ticker].dropna().empty:
         last_vol = asset_vol_period[ticker].dropna().iloc[-1] * 100
         last_z   = asset_vol_z[ticker].dropna().iloc[-1] if ticker in asset_vol_z.columns else 0
@@ -322,31 +376,67 @@ fig1.add_trace(go.Scatter(
     hovertemplate="%{y:.2f}%<extra>GVIX</extra>",
 ))
 
-# User portfolio line
+# User portfolio vol line
 if user_port_chart is not None and not user_port_chart.dropna().empty:
     fig1.add_trace(go.Scatter(
         x=user_port_chart.index,
         y=(user_port_chart * 100).round(2),
-        name="Your Portfolio",
+        name="Your Portfolio Vol",
         mode="lines",
         line=dict(color="#FF5722", width=2, dash="dash"),
-        hovertemplate="%{y:.2f}%<extra>Your Portfolio</extra>",
+        hovertemplate="%{y:.2f}%<extra>Your Portfolio Vol</extra>",
+    ))
+
+# GVIX Sharpe (secondary axis)
+if not gvix_sharpe_chart.dropna().empty:
+    fig1.add_trace(go.Scatter(
+        x=gvix_sharpe_chart.index,
+        y=gvix_sharpe_chart.round(3),
+        name="GVIX Sharpe",
+        mode="lines",
+        line=dict(color="#64B5F6", width=1.5, dash="dot"),
+        yaxis="y2",
+        hovertemplate="%{y:.2f}<extra>GVIX Sharpe</extra>",
+    ))
+
+# User portfolio Sharpe (secondary axis)
+if user_sharpe_chart is not None and not user_sharpe_chart.dropna().empty:
+    fig1.add_trace(go.Scatter(
+        x=user_sharpe_chart.index,
+        y=user_sharpe_chart.round(3),
+        name="Your Portfolio Sharpe",
+        mode="lines",
+        line=dict(color="#FFAB91", width=1.5, dash="dot"),
+        yaxis="y2",
+        hovertemplate="%{y:.2f}<extra>Your Sharpe</extra>",
     ))
 
 fig1.update_layout(
     title=dict(
-        text="30-Day Rolling Annualised Volatility",
+        text="30-Day Rolling Annualised Volatility & Sharpe Ratio",
         font=dict(size=16),
     ),
     xaxis_title="",
-    yaxis_title="Annualised Vol (%)",
-    yaxis_ticksuffix="%",
+    yaxis=dict(
+        title="Annualised Vol (%)",
+        ticksuffix="%",
+        side="left",
+    ),
+    yaxis2=dict(
+        title="Sharpe Ratio",
+        overlaying="y",
+        side="right",
+        showgrid=False,
+        zeroline=True,
+        zerolinecolor="rgba(255,255,255,0.15)",
+        zerolinewidth=1,
+    ),
     template="plotly_dark",
     paper_bgcolor="#0E1117",
     plot_bgcolor="#0E1117",
-    height=400,
+    height=420,
     hovermode="x unified",
-    margin=dict(t=55, b=35, l=55, r=20),
+    margin=dict(t=55, b=35, l=55, r=65),
     legend=dict(
         orientation="h",
         yanchor="bottom", y=1.02,
@@ -413,7 +503,8 @@ st.plotly_chart(fig2, use_container_width=True)
 
 st.caption(
     "Data via Yahoo Finance (yfinance). "
-    "Volatility = 30-day rolling std of daily log returns × √252. "
+    "Volatility = 30-day rolling std of daily returns × √252. "
+    "Sharpe = 30-day rolling annualised excess return ÷ annualised vol, using BIL as risk-free rate. "
     "Z-score computed relative to the selected look-back period. "
     "Not financial advice."
 )
